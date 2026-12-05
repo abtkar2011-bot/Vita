@@ -25,6 +25,9 @@ import math
 import os
 import random
 import re
+import shutil
+import subprocess
+import tempfile
 import time
 import xml.etree.ElementTree as ET
 import zipfile
@@ -85,6 +88,32 @@ NOTEBOOK_SYSTEM = (
     "اكتب باللغة العربية الفصحى بأسلوب منظم وواضح باستخدام تنسيق Markdown."
 )
 
+ASK_SYSTEM = (
+    "أنت فَطِن، مساعد ذكي يجيب عن أسئلة المستخدم عن ملف رفعه. "
+    "اعتمد فقط على مقاطع الملف المرفقة، ولا تخترع معلومات غير موجودة فيها. "
+    "بعد كل معلومة اذكر مصدرها بين قوسين باسم المقطع كما هو مكتوب، مثل (صفحة 3) أو (الشريحة 2). "
+    "إذا لم تجد الإجابة في المقاطع فقل بوضوح إن الملف لا يذكر ذلك. "
+    "أجب بإيجاز ووضوح بلغة السؤال، واستخدم نقاطاً عند الحاجة."
+)
+
+SLIDES_SYSTEM = (
+    "أنت فَطِن، مصمم عروض تقديمية محترف يحوّل المستندات إلى شرائح واضحة ومركّزة. "
+    "اعتمد على محتوى المستند فقط واكتب بلغته. "
+    "أعد دائماً JSON صالحاً فقط دون أي نص أو تنسيق إضافي."
+)
+
+MINUTES_SYSTEM = (
+    "أنت فَطِن، مساعد ذكي يكتب محاضر الاجتماعات بدقة ووضوح. "
+    "اعتمد على الملاحظات أو نص التسجيل المرفق فقط، ولا تخترع قرارات أو مهام أو أسماء غير موجودة. "
+    "أعد دائماً JSON صالحاً فقط دون أي نص أو تنسيق إضافي."
+)
+
+TRANSCRIBE_SYSTEM = "أنت فَطِن، تكتب نص التسجيلات الصوتية بدقة كما قيلت."
+TRANSCRIBE_PROMPT = (
+    "اكتب نص هذا التسجيل الصوتي كاملاً كما قيل وبلغته الأصلية، دون تلخيص أو إضافة. "
+    "إذا تعدد المتحدثون وعُرفت أسماؤهم فاكتب اسم المتحدث قبل كلامه."
+)
+
 NO_KEY_MSG = (
     "لم يتم ضبط مفتاح Gemini API على الخادم. أضف السطر التالي إلى ملف "
     "`.streamlit/secrets.toml` (أو إلى Secrets في Streamlit Cloud):\n\n"
@@ -96,6 +125,7 @@ PAGES = {
     "board": "🎨 السبورة التفاعلية",
     "sheets": "📊 منشئ الجداول",
     "notebook": "📚 مساعد المستندات",
+    "meeting": "📝 محضر الاجتماع",
     "profile": "👤 الملف الشخصي والإنتاجية",
 }
 
@@ -137,6 +167,11 @@ NOTEBOOK_TASKS = {
         "label": "🗺️ خريطة مفاهيمية",
         "title": "الخريطة المفاهيمية",
         "desc": "شجرة هرمية للأفكار والعلاقات بينها",
+    },
+    "slides": {
+        "label": "🖥️ عرض تقديمي",
+        "title": "العرض التقديمي",
+        "desc": "شرائح جاهزة من الملف، وتنزّلها PowerPoint",
     },
 }
 
@@ -392,14 +427,14 @@ div[role="radiogroup"] { gap: .3rem .6rem; }
 /* الدردشة - ترحيب */
 .vita-welcome { text-align: center; padding: 1.6rem 1rem .6rem; }
 .vita-welcome .vita-login-logo { width: 64px; height: 64px; font-size: 1.9rem; border-radius: 20px; }
-/* الشعار كصورة: عقل في مدار الكود */
+/* الشعار كصورة: مصباح فَطِن */
 .vita-logo.has-img, .vita-login-logo.has-img {
-  background: none; padding: 0; overflow: hidden; box-shadow: 0 10px 28px rgba(91, 227, 154, .16);
+  background: none; padding: 0; overflow: hidden; box-shadow: 0 10px 28px rgba(23, 103, 218, .30);
 }
 .vita-logo.has-img img, .vita-login-logo.has-img img { width: 100%; height: 100%; display: block; }
 .vita-login-art {
-  display: block; width: 190px; height: 190px; margin: -1rem auto .2rem;
-  filter: drop-shadow(0 10px 30px rgba(127, 115, 227, .25));
+  display: block; width: 150px; height: 150px; margin: 0 auto 1rem;
+  filter: drop-shadow(0 14px 34px rgba(23, 103, 218, .38));
 }
 .vita-welcome-title { font-size: 1.5rem; font-weight: 800; color: #f8fafc; }
 .vita-welcome-sub { color: var(--muted); margin-top: .3rem; }
@@ -485,6 +520,43 @@ div[role="radiogroup"] { gap: .3rem .6rem; }
 .vita-opt small { font-weight: 700; opacity: .9; white-space: nowrap; }
 .vita-explain { margin-top: .55rem; color: var(--muted); font-size: .9rem; line-height: 1.8; }
 
+/* اسأل ملفك + استمع للملخص */
+.vita-sources { margin-top: .7rem; font-size: .85rem; }
+.vita-sources .vita-chip { background: rgba(23, 103, 218, .18); border-color: rgba(96, 165, 250, .35); color: #dbeafe; }
+.vita-listen {
+  display: flex; flex-wrap: wrap; gap: .2rem .7rem; align-items: baseline;
+  margin: 1.1rem 0 .6rem; padding-top: 1rem; border-top: 1px dashed rgba(148, 163, 184, .28);
+}
+.vita-listen b { color: #f1f5f9; font-size: 1.05rem; }
+
+/* العرض التقديمي */
+.vs-deck { display: grid; grid-template-columns: repeat(auto-fill, minmax(300px, 1fr)); gap: .9rem; margin: .2rem 0 1rem; }
+.vs-card {
+  aspect-ratio: 16 / 9; background: #fff; color: #1f2740; border-radius: 14px; overflow: hidden;
+  display: flex; flex-direction: column; box-shadow: 0 12px 26px rgba(0, 0, 0, .35);
+}
+.vs-head {
+  display: flex; justify-content: space-between; align-items: center; gap: .6rem; padding: .55rem .9rem;
+  background: linear-gradient(135deg, #0b4dbb, #1767da); color: #fff; font-weight: 800; font-size: .95rem;
+  border-bottom: 3px solid #fb9203; line-height: 1.5;
+}
+.vs-head b { font-size: .72rem; background: rgba(255, 255, 255, .2); border-radius: 999px; padding: .05rem .55rem; }
+[data-testid="stMarkdownContainer"] .vs-card ul { margin: .6rem 0 0; padding: 0 1.7rem 0 .9rem; overflow: hidden; }
+.vs-deck[dir="ltr"] .vs-card ul { padding: 0 .9rem 0 1.7rem !important; }
+.vs-card li { font-size: .8rem; line-height: 1.6; color: #334155; margin-bottom: .2rem; }
+.vs-cover {
+  align-items: center; justify-content: center; text-align: center; padding: 1rem;
+  background: linear-gradient(135deg, #0a2a66, #0b4dbb 60%, #1767da); color: #fff;
+}
+.vs-cover img { width: 48px; height: 48px; border-radius: 12px; margin-bottom: .55rem; }
+.vs-cover-title { font-weight: 800; font-size: 1.15rem; line-height: 1.4; }
+.vs-cover-sub { font-size: .8rem; opacity: .85; margin-top: .35rem; }
+
+/* محضر الاجتماع */
+.vita-minutes-title { font-size: 1.4rem; font-weight: 800; color: #f8fafc; margin-bottom: .7rem; line-height: 1.4; }
+[data-testid="stMarkdownContainer"] .vita-list-card ul { margin: 0; padding-right: 1.25rem; }
+.vita-list-card li { margin-bottom: .45rem; line-height: 1.8; color: #e2e8f0; }
+
 @media (max-width: 760px) {
   .vita-hero { padding: 1rem; }
   .vita-hero-title { font-size: 1.35rem; }
@@ -533,8 +605,8 @@ def asset_data_uri(name):
 
 
 def logo_tile(css_class):
-    """أيقونة فَطِن (عقل في مدار الكود)، وحرف «ف» كاحتياط إذا الصورة غير موجودة."""
-    uri = asset_data_uri("fatin_icon.svg")
+    """أيقونة فَطِن (مصباح الفكرة)، وحرف «ف» كاحتياط إذا الصورة غير موجودة."""
+    uri = asset_data_uri("fatin_icon.png")
     if not uri:
         return f'<div class="{css_class}">ف</div>'
     return f'<div class="{css_class} has-img"><img src="{uri}" alt="شعار فَطِن"></div>'
@@ -549,7 +621,7 @@ def page_icon():
 
 
 def login_logo():
-    uri = asset_data_uri("fatin_logo.svg")
+    uri = asset_data_uri("fatin_logo.png")
     if not uri:
         return logo_tile("vita-login-logo")
     return f'<img class="vita-login-art" src="{uri}" alt="شعار فَطِن">'
@@ -713,6 +785,7 @@ def new_user_data(username, password, display_name=None):
         "sheet_v": 0,
         "notebook": {},
         "processed_files": [],
+        "meetings": [],
         "pomo": {
             "mode": "focus",
             "minutes": {k: v["minutes"] for k, v in POMO_MODES.items()},
@@ -1971,24 +2044,49 @@ def parse_pdf(data):
             text = ""
         if len(text) >= MIN_PAGE_TEXT or ocr_pages >= MAX_OCR_PAGES:
             if text:
-                segments.append(("text", text))
+                segments.append(("text", text, f"صفحة {index + 1}"))
             continue
         image = render_pdf_page(data, index, cache)
         if image:
             ocr_pages += 1
             segments.append(("image", image, f"صفحة {index + 1}"))
         elif text:
-            segments.append(("text", text))
+            segments.append(("text", text, f"صفحة {index + 1}"))
     return {"kind": "pdf", "count": len(reader.pages), "segments": segments}
+
+
+def word_pages(xml_bytes):
+    """فقرات مستند Word مقسّمة على الصفحات حسب فواصل الصفحات المحفوظة في الملف (إن وُجدت)."""
+    root = ET.fromstring(xml_bytes)
+    pages, current, breaks = [], [], 0
+    for para in root.iter(W_NS + "p"):
+        page_break = any(
+            el.tag == W_NS + "lastRenderedPageBreak" or (el.tag == W_NS + "br" and el.get(W_NS + "type") == "page")
+            for el in para.iter()
+        )
+        if page_break and current:
+            pages.append(current)
+            current = []
+            breaks += 1
+        line = "".join(node.text or "" for node in para.iter(W_NS + "t")).strip()
+        if line:
+            current.append(line)
+    if current:
+        pages.append(current)
+    return pages, breaks
 
 
 def parse_word(data):
     with zipfile.ZipFile(io.BytesIO(data)) as archive:
-        lines = xml_lines(archive.read("word/document.xml"), W_NS + "p", W_NS + "t")
-        segments = [("text", "\n".join(lines))] if lines else []
+        pages, breaks = word_pages(archive.read("word/document.xml"))
+        lines = [line for page in pages for line in page]
+        if breaks:  # أرقام الصفحات معروفة، فنحتفظ بها ليستشهد بها «اسأل ملفك»
+            segments = [("text", "\n".join(page), f"صفحة {n}") for n, page in enumerate(pages, 1)]
+        else:
+            segments = [("text", "\n".join(lines))] if lines else []
         if len(" ".join(lines)) < 50:  # مستند Word عبارة عن صور ممسوحة
             segments += zip_media_images(archive, "word/media/")
-    return {"kind": "word", "count": None, "segments": segments}
+    return {"kind": "word", "count": len(pages) if breaks else None, "segments": segments}
 
 
 def parse_slides(data):
@@ -2002,7 +2100,7 @@ def parse_slides(data):
             lines = xml_lines(archive.read(name), A_NS + "p", A_NS + "t")
             total += len(" ".join(lines))
             if lines:
-                segments.append(("text", f"[الشريحة {number}]\n" + "\n".join(lines)))
+                segments.append(("text", f"[الشريحة {number}]\n" + "\n".join(lines), f"الشريحة {number}"))
         if total < 50 * max(1, len(slides)) // 2:  # شرائح معظمها صور
             segments += zip_media_images(archive, "ppt/media/")
     return {"kind": "slides", "count": len(slides), "segments": segments}
@@ -2028,12 +2126,13 @@ def parse_spreadsheet(data):
         sheets = pd.read_excel(io.BytesIO(data), sheet_name=None)
     except ImportError:
         raise UnsupportedFile("صيغة Excel القديمة (xls) تحتاج مكتبة إضافية؛ احفظ الملف بصيغة xlsx ثم ارفعه.")
-    parts = []
+    segments = []
     for name, frame in sheets.items():
         frame = frame.dropna(how="all").dropna(axis=1, how="all")
         if not frame.empty:
-            parts.append(f"[ورقة: {name}] ({len(frame)} صفاً)\n" + frame.head(300).to_csv(index=False))
-    return {"kind": "sheet", "count": len(sheets), "segments": [("text", "\n\n".join(parts))]}
+            body = f"[ورقة: {name}] ({len(frame)} صفاً)\n" + frame.head(300).to_csv(index=False)
+            segments.append(("text", body, f"ورقة «{name}»"))
+    return {"kind": "sheet", "count": len(sheets), "segments": segments}
 
 
 def legacy_office_text(data):
@@ -2083,7 +2182,10 @@ def parse_document(data, filename):
     """يقرأ أي ملف ويعيده كمقاطع نصية أو صور تحتاج OCR."""
     ext = filename.lower().rsplit(".", 1)[-1] if "." in filename else ""
     if ext in MEDIA_EXTS:
-        raise UnsupportedFile("ملفات الصوت والفيديو غير مدعومة حالياً. ارفع ملفاً نصياً أو PDF أو صورة.")
+        raise UnsupportedFile(
+            "ملفات الصوت والفيديو لا تُقرأ هنا. للتسجيلات الصوتية استخدم صفحة «📝 محضر الاجتماع»، "
+            "أو ارفع ملفاً نصياً أو PDF أو صورة."
+        )
     if ext in ARCHIVE_EXTS:
         raise UnsupportedFile("الملفات المضغوطة والبرامج غير مدعومة. فك الضغط وارفع الملف نفسه.")
     try:
@@ -2171,9 +2273,26 @@ def ocr_available():
         return False
 
 
+UNIT_WORDS = 220  # طول المقطع عندما لا نعرف أرقام الصفحات
+UNIT_MAX_WORDS = 900  # الصفحة الطويلة جداً تُقسم إلى أجزاء بنفس رقمها
+
+
+def split_units(body, label):
+    """مقاطع يمكن الاستشهاد بها: صفحة/شريحة كاملة، أو أجزاء مرقّمة إن لم نعرف الصفحات."""
+    words = body.split()
+    if not words:
+        return []
+    if label:
+        if len(words) <= UNIT_MAX_WORDS:
+            return [{"label": label, "text": body}]
+        step = UNIT_MAX_WORDS // 2
+        return [{"label": label, "text": " ".join(words[i : i + step])} for i in range(0, len(words), step)]
+    return [{"label": None, "text": " ".join(words[i : i + UNIT_WORDS])} for i in range(0, len(words), UNIT_WORDS)]
+
+
 def document_text(parsed, file_id):
-    """يجمع نص الملف، ويقرأ الصفحات المصوّرة بالـ OCR مع شريط تقدم (مرة واحدة لكل ملف)."""
-    cache = st.session_state.setdefault("doc_text_cache", {})
+    """يجمع نص الملف ومقاطعه (مع رقم صفحة كل مقطع)، ويقرأ الصفحات المصوّرة بالـ OCR مرة واحدة لكل ملف."""
+    cache = st.session_state.setdefault("doc_cache_v2", {})
     if file_id in cache:
         return cache[file_id]
 
@@ -2193,14 +2312,24 @@ def document_text(parsed, file_id):
                 ocr_note = f"تعذّرت قراءة بعض الصور بالتعرف الضوئي: {err}"
         bar.empty()
 
-    parts = []
+    parts, units = [], []
     for index, seg in enumerate(parsed["segments"]):
         if seg[0] == "text":
-            parts.append(seg[1].strip())
-        elif ocr_results.get(index):
-            parts.append(f"[{seg[2]}]\n{ocr_results[index]}")
-    text = "\n\n".join(p for p in parts if p).strip()
-    result = (text, len(images), ocr_note)
+            body, label = seg[1].strip(), (seg[2] if len(seg) > 2 else None)
+            if body:
+                parts.append(body)
+        else:
+            body, label = (ocr_results.get(index) or "").strip(), seg[2]
+            if body:
+                parts.append(f"[{label}]\n{body}")
+        units += split_units(body, label)
+    number = 0
+    for unit in units:
+        if not unit["label"]:
+            number += 1
+            unit["label"] = f"المقطع {number}"
+    text = "\n\n".join(parts).strip()
+    result = (text, len(images), ocr_note, units)
     if not ocr_note:
         cache[file_id] = result
     return result
@@ -2426,32 +2555,573 @@ def render_quiz(result, doc_name):
     st.button("🔁 إعادة المحاولة", key=f"quiz_retry_{result['id']}", on_click=retry_quiz, args=(result,))
 
 
+# ---------------- أدوات مشتركة لردود الذكاء الاصطناعي ----------------
+def clean_line(value):
+    """سطر نظيف من رد الذكاء الاصطناعي: بلا رموز تعداد أو تنسيق Markdown."""
+    text = re.sub(r"^\s*(?:[-*•▪◦]|\d+[.)])\s*", "", str(value or ""))
+    text = re.sub(r"[*_`#]+", "", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def extract_json(raw):
+    """يستخرج كائن JSON من رد الذكاء الاصطناعي (يتحمل الأسوار ``` والفواصل الزائدة)."""
+    raw = re.sub(r"```(?:json)?", "", raw or "")
+    start, end = raw.find("{"), raw.rfind("}")
+    if start < 0 or end <= start:
+        return None
+    blob = raw[start : end + 1]
+    for candidate in (blob, re.sub(r",\s*([}\]])", r"\1", blob)):
+        try:
+            data = json.loads(candidate)
+        except ValueError:
+            continue
+        return data if isinstance(data, dict) else None
+    return None
+
+
+def ai_collect(prompt, system, temperature, waiting, progress=None):
+    """يجمع رد الذكاء الاصطناعي كاملاً (بدون عرضه) مع رسالة انتظار تتحدث أثناء الكتابة."""
+    contents = [{"role": "user", "parts": [{"text": prompt}]}]
+    status = st.empty()
+    status.markdown(waiting)
+    raw = ""
+    try:
+        for chunk in ai_stream(contents, system, temperature, status, fallback=None):
+            raw += chunk
+            note = progress(raw) if progress else None
+            if note:
+                status.markdown(note)
+    except VitaError:
+        pass
+    status.empty()
+    return raw
+
+
+def is_rtl(text):
+    return bool(re.search(r"[؀-ۿ]", text or ""))
+
+
+# ---------------- اسأل ملفك ----------------
+ASK_SUGGESTIONS = [
+    "ما الفكرة الرئيسية في الملف؟",
+    "ما أهم الأرقام والتواريخ المذكورة؟",
+    "اشرح لي أصعب جزء في الملف ببساطة",
+]
+DIGITS_AR = str.maketrans("٠١٢٣٤٥٦٧٨٩", "0123456789")
+
+
+def unit_keys(text):
+    keys = (word_key(w) for w in WORD_RE.findall(text))
+    return [k for k in keys if len(k) >= 3 and k not in STOP_KEYS]
+
+
+def rank_units(units, question, budget):
+    """يختار مقاطع الملف الأقرب للسؤال (بالكلمات المفتاحية) ضمن حد الأحرف المسموح، مرتبة كما في الملف."""
+    if sum(len(u["text"]) for u in units) <= budget:
+        return list(range(len(units)))
+    wanted = set(unit_keys(question))
+    counts = [Counter(unit_keys(u["text"])) for u in units]
+    df = Counter(k for c in counts for k in c)
+    total = len(units)
+    scored = []
+    for i, c in enumerate(counts):
+        score = sum((1 + math.log(c[k])) * math.log(1 + total / df[k]) for k in wanted if c.get(k))
+        if score > 0:
+            scored.append((score, i))
+    order = [i for _, i in sorted(scored, key=lambda item: (-item[0], item[1]))] or list(range(total))
+    chosen, used = [], 0
+    for i in order:
+        size = len(units[i]["text"])
+        if used + size <= budget:
+            chosen.append(i)
+            used += size
+    return sorted(chosen) or [0]
+
+
+def ask_prompt(units, picked, question, filename):
+    blocks = "\n\n".join(f"[{units[i]['label']}]\n{units[i]['text']}" for i in picked)
+    return (
+        f"مقاطع من الملف «{filename}» (اسم كل مقطع بين القوسين المربعين قبله):\n<<<\n{blocks}\n>>>\n\n"
+        f"سؤال المستخدم: {question}\n"
+        "أجب من المقاطع أعلاه فقط، واذكر بعد كل معلومة اسم المقطع الذي أخذتها منه بين قوسين، مثل (صفحة 3)."
+    )
+
+
+def local_ask_answer(units, question):
+    """بدون ذكاء اصطناعي: أقرب جمل الملف للسؤال مع رقم صفحتها."""
+    wanted = set(unit_keys(question))
+    found = []
+    for order, unit in enumerate(units):
+        for sentence in split_sentences(unit["text"]):
+            score = len(wanted & set(unit_keys(sentence)))
+            if score:
+                found.append((-score, order, sentence, unit["label"]))
+    if not found:
+        return "لم أجد في الملف جزءاً يطابق سؤالك مباشرة. جرّب كلمات من نص الملف نفسه." + LOCAL_NOTE
+    lines, seen = ["هذه أقرب الأجزاء في الملف لسؤالك:", ""], set()
+    for _, _, sentence, label in sorted(found):
+        if sentence in seen:
+            continue
+        seen.add(sentence)
+        lines.append(f"- «{shorten(sentence, 40)}» ({label})")
+        if len(seen) == 3:
+            break
+    return "\n".join(lines) + LOCAL_NOTE
+
+
+def cited_labels(answer, units):
+    """أسماء المقاطع (الصفحات/الشرائح) التي استشهد بها الرد، بترتيبها في الملف."""
+    text = (answer or "").translate(DIGITS_AR)
+    labels = []
+    for unit in units:
+        label = unit["label"]
+        if label not in labels and re.search(re.escape(label) + r"(?!\d)", text):
+            labels.append(label)
+    return labels
+
+
+def sources_html(labels):
+    chips = "".join(f'<span class="vita-chip">📄 {esc(label)}</span>' for label in labels)
+    return f'<div class="vita-chips vita-sources"><span class="vita-muted">المصادر:</span>{chips}</div>'
+
+
+def queue_question(file_id, text):
+    st.session_state[f"ask_pending_{file_id}"] = text
+
+
+def render_ask_file(u, doc, units, filename, file_id, budget):
+    section_title("💬 اسأل ملفك")
+    st.caption("اسأل أي سؤال عن الملف، وفَطِن يجاوبك منه ويذكر لك من أي صفحة أخذ المعلومة.")
+    qa = doc.setdefault("qa", [])
+    user_avatar = u["profile"].get("avatar_bytes") or u["profile"].get("avatar", "🎓")
+    for turn in qa:
+        with st.chat_message("user", avatar=user_avatar):
+            st.markdown(turn["q"])
+        with st.chat_message("assistant", avatar=ASSISTANT_AVATAR):
+            st.markdown(tidy_math(turn["a"]))
+            if turn.get("sources"):
+                html_block(sources_html(turn["sources"]))
+    if not qa:
+        cols = st.columns(len(ASK_SUGGESTIONS))
+        for i, text in enumerate(ASK_SUGGESTIONS):
+            cols[i].button(text, key=f"ask_sug_{file_id}_{i}", on_click=queue_question, args=(file_id, text))
+    with st.form(f"ask_form_{file_id}", clear_on_submit=True, border=False):
+        q_col, b_col = st.columns([5, 1])
+        typed = q_col.text_input(
+            "سؤالك عن الملف", placeholder="اكتب سؤالك عن الملف هنا...", label_visibility="collapsed"
+        )
+        sent = b_col.form_submit_button("💬 اسأل", type="primary")
+    pending = st.session_state.pop(f"ask_pending_{file_id}", "")
+    question = ((typed if sent else "") or pending or "").strip()
+    if not question:
+        return
+
+    with st.chat_message("user", avatar=user_avatar):
+        st.markdown(question)
+    with st.chat_message("assistant", avatar=ASSISTANT_AVATAR):
+        picked = rank_units(units, question, budget)
+        contents = []
+        for turn in qa[-3:]:  # آخر الأسئلة تعطي سياقاً للأسئلة المتابِعة
+            contents.append({"role": "user", "parts": [{"text": turn["q"]}]})
+            contents.append({"role": "model", "parts": [{"text": turn["a"]}]})
+        contents.append({"role": "user", "parts": [{"text": ask_prompt(units, picked, question, filename)}]})
+        answer, error = stream_answer(
+            contents, ASK_SYSTEM, temperature=0.3, fallback=lambda: local_ask_answer(units, question)
+        )
+    if answer and not error:
+        qa.append({"q": question, "a": answer, "sources": cited_labels(answer, units)})
+        log_activity("💬", f"سألت الملف «{filename}»: «{question[:40]}»")
+        st.rerun()
+
+
+# ---------------- استمع للملخص ----------------
+EMOJI_RE = re.compile(
+    "[\U0001F000-\U0001FAFF☀-➿⬀-⯿←-⇿⌀-⏿■-◿️‍⃣]"
+)
+TTS_MAX_CHARS = 3000
+
+
+def speech_text(markdown_text):
+    """يحوّل نص Markdown إلى كلام صافٍ للقراءة بصوت: بلا رموز تنسيق ولا إيموجي ولا ملاحظات جانبية."""
+    text = re.sub(r"```.*?```", " ", markdown_text or "", flags=re.S)
+    text = re.sub(r"\[([^\]]+)\]\([^)]*\)", r"\1", text)
+    text = re.sub(r"^\s*>.*$", "", text, flags=re.M)
+    text = re.sub(r"^\s*(?:[-*+•]|\d+[.)])\s+", "", text, flags=re.M)
+    text = re.sub(r"^\s*-{3,}\s*$", "", text, flags=re.M)
+    text = re.sub(r"[#*_`|~>]", " ", text)
+    text = EMOJI_RE.sub(" ", text)
+    sentences = []
+    for line in text.splitlines():
+        line = re.sub(r"\s+", " ", line).strip(" :-–")
+        if line:
+            sentences.append(line if line[-1] in ".!?؟،؛:" else line + ".")
+    return " ".join(sentences)
+
+
+def speech_lang(text):
+    arabic = len(re.findall(r"[؀-ۿ]", text))
+    latin = len(re.findall(r"[A-Za-z]", text))
+    return "ar" if arabic >= latin else "en"
+
+
+def clip_for_speech(text, limit=TTS_MAX_CHARS):
+    if len(text) <= limit:
+        return text
+    cut = max(text.rfind(mark, 0, limit) for mark in ".؟!")
+    return text[: cut + 1] if cut > limit // 2 else text[:limit]
+
+
+@st.cache_data(show_spinner=False, max_entries=16)
+def tts_mp3(text, lang):
+    """ملف MP3 للنص بصوت Google (مكتبة gTTS)."""
+    from gtts import gTTS
+
+    buffer = io.BytesIO()
+    gTTS(text=text, lang=lang).write_to_fp(buffer)
+    return buffer.getvalue()
+
+
+BROWSER_SPEECH_HTML = """
+<div dir="rtl" class="row">
+  <button id="play">▶️ تشغيل</button><button id="stop">⏹️ إيقاف</button>
+  <label>السرعة <select id="rate"><option value="0.85">0.85×</option><option value="1" selected>1×</option>
+  <option value="1.2">1.2×</option><option value="1.5">1.5×</option></select></label>
+  <span id="msg"></span>
+</div>
+<style>
+  body { margin: 0; background: transparent; color: #e2e8f0; font-family: Tajawal, 'Segoe UI', Tahoma, sans-serif; }
+  .row { display: flex; gap: 8px; align-items: center; flex-wrap: wrap; padding: 4px 2px; }
+  button { background: #1e293b; color: #e2e8f0; border: 1px solid #334155; border-radius: 10px;
+           padding: 8px 14px; font: inherit; font-weight: 700; cursor: pointer; }
+  button:hover { border-color: #3b82f6; }
+  select { background: #0f172a; color: #e2e8f0; border: 1px solid #334155; border-radius: 8px; padding: 4px; }
+  label, #msg { color: #94a3b8; font-size: 14px; }
+</style>
+<script>
+  const TEXT = __TEXT__, LANG = __LANG__;
+  const synth = window.speechSynthesis, msg = document.getElementById("msg");
+  const voice = () => (synth ? synth.getVoices() : []).find(v => (v.lang || "").toLowerCase().startsWith(LANG.slice(0, 2)));
+  document.getElementById("play").onclick = () => {
+    if (!synth) { msg.textContent = "المتصفح لا يدعم القراءة الصوتية."; return; }
+    synth.cancel();
+    const v = voice();
+    msg.textContent = v ? "" : "لا يوجد صوت بهذه اللغة في جهازك؛ جرّب متصفحاً آخر.";
+    for (const part of TEXT.match(/[^.!؟?]+[.!؟?]*/g) || [TEXT]) {
+      const u = new SpeechSynthesisUtterance(part.trim());
+      u.lang = LANG; u.rate = parseFloat(document.getElementById("rate").value);
+      if (v) u.voice = v;
+      synth.speak(u);
+    }
+  };
+  document.getElementById("stop").onclick = () => synth && synth.cancel();
+</script>
+"""
+
+
+def browser_speech(text, lang):
+    """قراءة بصوت المتصفح نفسه (بديل عندما يتعذر تجهيز ملف MP3)."""
+    markup = BROWSER_SPEECH_HTML.replace("__TEXT__", json.dumps(text).replace("</", "<\\/"))
+    components.html(markup.replace("__LANG__", json.dumps("ar-SA" if lang == "ar" else "en-US")), height=60)
+
+
+def render_listen(result, key, base_name):
+    """«استمع للملخص»: ملف صوتي للملخص تشغّله أو تنزّله، وصوت المتصفح كبديل."""
+    spoken = speech_text(result["text"])
+    if not spoken:
+        return
+    html_block(
+        '<div class="vita-listen"><b>🎧 استمع للملخص</b>'
+        '<span class="vita-muted">يقرأ لك فَطِن الملخص بصوت واضح، فتسمعه وأنت في الطريق.</span></div>'
+    )
+    lang = speech_lang(spoken)
+    audio = result.get("audio")
+    if audio is None:
+        if st.button("🎧 شغّل الملخص صوتياً", key=f"listen_{key}", type="primary"):
+            with st.spinner("فَطِن يجهّز الصوت..."):
+                try:
+                    result["audio"] = tts_mp3(clip_for_speech(spoken), lang)
+                    result["autoplay"] = True
+                except Exception:
+                    result["audio"] = b""
+            st.rerun()
+        return
+    if audio:
+        st.audio(audio, format="audio/mpeg", autoplay=bool(result.pop("autoplay", False)))
+        st.download_button(
+            "⬇️ تنزيل الصوت (MP3)",
+            data=audio,
+            file_name=f"{base_name}_summary.mp3",
+            mime="audio/mpeg",
+            key=f"listen_dl_{key}",
+        )
+        return
+    st.caption("تعذّر تجهيز ملف الصوت الآن، فاستمع بصوت المتصفح بالأسفل، أو أعد المحاولة بعد قليل.")
+    browser_speech(clip_for_speech(spoken, 12000), lang)
+    if st.button("🔁 أعد محاولة تجهيز ملف الصوت", key=f"listen_retry_{key}"):
+        result.pop("audio", None)
+        st.rerun()
+
+
+# ---------------- من ملف إلى عرض تقديمي ----------------
+BRAND_BLUE, BRAND_NAVY, BRAND_SKY = "0B4DBB", "0A2A66", "1767DA"
+BRAND_ORANGE, BRAND_INK, BRAND_GRAY = "FB9203", "1F2740", "5A6478"
+
+
+def slides_prompt(text, filename, n_slides):
+    return (
+        f"حوّل المستند التالي إلى عرض تقديمي من {n_slides} شرائح محتوى.\n"
+        "- لكل شريحة عنوان قصير (2 إلى 6 كلمات) ومن 3 إلى 5 نقاط مختصرة، لا تزيد النقطة عن 14 كلمة.\n"
+        "- رتّب الشرائح بتسلسل منطقي: مقدمة، ثم الأفكار الرئيسية، ثم الخلاصة في آخر شريحة.\n"
+        "- في notes اكتب ملاحظة للمقدّم من جملتين تساعده يشرح الشريحة.\n"
+        "- اكتب بلغة المستند نفسها.\n"
+        "أعد النتيجة بصيغة JSON فقط بهذا الشكل:\n"
+        '{"title": "عنوان العرض", "subtitle": "سطر قصير يوضح موضوع العرض", '
+        '"slides": [{"title": "عنوان الشريحة", "bullets": ["نقطة", "نقطة"], "notes": "ملاحظة للمقدّم"}]}\n\n'
+        f"---\nاسم الملف: {filename}\nمحتوى المستند:\n<<<\n{text}\n>>>"
+    )
+
+
+def parse_slides_json(raw, n_slides):
+    data = extract_json(raw)
+    if not data:
+        return None
+    slides = []
+    for item in data.get("slides") or []:
+        if not isinstance(item, dict):
+            continue
+        title = clean_line(item.get("title"))[:90]
+        bullets = [clean_line(b)[:170] for b in item.get("bullets") or item.get("points") or []]
+        bullets = [b for b in bullets if b][:6]
+        if title and bullets:
+            slides.append({"title": title, "bullets": bullets, "notes": clean_line(item.get("notes"))[:700]})
+    if len(slides) < 2:
+        return None
+    return {
+        "title": clean_line(data.get("title"))[:100] or "عرض تقديمي",
+        "subtitle": clean_line(data.get("subtitle"))[:160],
+        "slides": slides[: n_slides + 1],
+    }
+
+
+def local_slides(info, filename, n_slides):
+    """عرض بسيط بدون ذكاء اصطناعي: نظرة عامة، شريحة لكل مفهوم رئيسي، ثم الخلاصة."""
+    forms, sentences = info["forms"], info["sentences"]
+    if len(sentences) < 3 or len(info["keywords"]) < 2:
+        return None
+    slides = [{"title": "نظرة عامة", "bullets": [shorten(s, 16) for s in sentences[:3]], "notes": ""}]
+    used = set(sentences[:3])
+    for key in info["keywords"]:
+        if len(slides) >= n_slides - 1:
+            break
+        related = [s for s, keys in zip(sentences, info["sent_keys"]) if key in keys and s not in used][:4]
+        if len(related) >= 2:
+            used.update(related)
+            slides.append({"title": forms[key], "bullets": [shorten(s, 16) for s in related], "notes": ""})
+    slides.append({"title": "الخلاصة", "bullets": [shorten(s, 16) for s in top_sentences(info, 4)], "notes": ""})
+    title = filename.rsplit(".", 1)[0].replace("_", " ").strip() or "عرض تقديمي"
+    return {"title": title, "subtitle": "عرض تقديمي أعدّه فَطِن من الملف", "slides": slides}
+
+
+def generate_slides(doc_text, filename, n_slides):
+    """يطلب الشرائح من الذكاء الاصطناعي، وإن تعذّر ذلك يصنعها محلياً. يعيد (العرض، المصدر)."""
+
+    def progress(raw):
+        done = raw.count('"bullets"')
+        return f"🖥️ *فَطِن يكتب الشريحة {min(done, n_slides)} من {n_slides}...*" if done else None
+
+    raw = ai_collect(
+        slides_prompt(doc_text, filename, n_slides), SLIDES_SYSTEM, 0.4, "💭 *فَطِن يجهّز شرائح العرض من الملف...*", progress
+    )
+    deck = parse_slides_json(raw, n_slides)
+    if deck:
+        return deck, "ai"
+    return local_slides(analyze_document(doc_text), filename, n_slides), "local"
+
+
+def slides_markdown(deck, local=False):
+    lines = [f"### 🖥️ {deck['title']}"]
+    if deck.get("subtitle"):
+        lines.append(f"*{deck['subtitle']}*")
+    if local:
+        lines.append(DOC_LOCAL_NOTE)
+    for number, slide in enumerate(deck["slides"], 1):
+        lines.append(f"\n**الشريحة {number}: {slide['title']}**")
+        lines += [f"- {b}" for b in slide["bullets"]]
+        if slide.get("notes"):
+            lines.append(f"\n> 🗣️ {slide['notes']}")
+    return "\n".join(lines)
+
+
+def slides_preview_html(deck):
+    rtl = is_rtl(deck["title"] + "".join(s["title"] for s in deck["slides"]))
+    logo = asset_data_uri("fatin_icon.png")
+    logo_img = f'<img src="{logo}" alt="">' if logo else ""
+    cards = [
+        f'<div class="vs-card vs-cover">{logo_img}<div class="vs-cover-title">{esc(deck["title"])}</div>'
+        f'<div class="vs-cover-sub">{esc(deck.get("subtitle", ""))}</div></div>'
+    ]
+    for number, slide in enumerate(deck["slides"], 1):
+        bullets = "".join(f"<li>{esc(b)}</li>" for b in slide["bullets"])
+        cards.append(
+            f'<div class="vs-card"><div class="vs-head"><span>{esc(slide["title"])}</span><b>{number}</b></div>'
+            f"<ul>{bullets}</ul></div>"
+        )
+    return f'<div class="vs-deck" dir="{"rtl" if rtl else "ltr"}">{"".join(cards)}</div>'
+
+
+def build_pptx(deck):
+    """ملف PowerPoint بتصميم فَطِن: شريحة عنوان، شرائح المحتوى مع ملاحظات المقدّم، ثم شريحة ختام."""
+    from pptx import Presentation
+    from pptx.dml.color import RGBColor
+    from pptx.enum.shapes import MSO_SHAPE
+    from pptx.enum.text import MSO_ANCHOR, PP_ALIGN
+    from pptx.oxml.ns import qn
+    from pptx.util import Inches, Pt
+
+    rtl = is_rtl(deck["title"] + "".join(b for s in deck["slides"] for b in s["bullets"]))
+    side = PP_ALIGN.RIGHT if rtl else PP_ALIGN.LEFT
+    prs = Presentation()
+    prs.slide_width, prs.slide_height = Inches(13.333), Inches(7.5)
+    width, height = prs.slide_width, prs.slide_height
+    blank = prs.slide_layouts[6]
+    logo = os.path.join(ASSETS_DIR, "fatin_logo.png")
+    has_logo = os.path.exists(logo)
+
+    def rect(slide, x, y, w, h, color, color2=None):
+        shape = slide.shapes.add_shape(MSO_SHAPE.RECTANGLE, x, y, w, h)
+        if color2:
+            shape.fill.gradient()
+            shape.fill.gradient_angle = 35
+            stops = shape.fill.gradient_stops
+            stops[0].color.rgb, stops[1].color.rgb = RGBColor.from_string(color), RGBColor.from_string(color2)
+        else:
+            shape.fill.solid()
+            shape.fill.fore_color.rgb = RGBColor.from_string(color)
+        shape.line.fill.background()
+        shape.shadow.inherit = False
+        return shape
+
+    def text(slide, x, y, w, h, lines, size, color, bold=False, align=None, anchor=MSO_ANCHOR.TOP, gap=0):
+        frame = slide.shapes.add_textbox(x, y, w, h).text_frame
+        frame.word_wrap = True
+        frame.vertical_anchor = anchor
+        for i, line in enumerate(lines):
+            para = frame.paragraphs[0] if i == 0 else frame.add_paragraph()
+            para.alignment = align if align is not None else side
+            if is_rtl(line):
+                para._p.get_or_add_pPr().set("rtl", "1")
+            if gap:
+                para.space_after = Pt(gap)
+            run = para.add_run()
+            run.text = line
+            run.font.size, run.font.bold, run.font.name = Pt(size), bold, "Arial"
+            run.font.color.rgb = RGBColor.from_string(color)
+            rpr = run._r.get_or_add_rPr()
+            rpr.set("lang", "ar-SA" if is_rtl(line) else "en-US")
+            rpr.append(rpr.makeelement(qn("a:cs"), {"typeface": "Arial"}))  # خط الحروف العربية
+        return frame
+
+    def footer(slide, label):
+        if has_logo:
+            slide.shapes.add_picture(logo, Inches(0.45) if rtl else width - Inches(0.95), height - Inches(0.78), height=Inches(0.46))
+        x = width - Inches(2.2) if rtl else Inches(0.5)
+        text(slide, x, height - Inches(0.8), Inches(1.7), Inches(0.5), [label], 12, BRAND_GRAY, anchor=MSO_ANCHOR.MIDDLE)
+
+    def cover(title, subtitle, note):
+        slide = prs.slides.add_slide(blank)
+        rect(slide, 0, 0, width, height, BRAND_NAVY, BRAND_SKY)
+        if has_logo:
+            slide.shapes.add_picture(logo, (width - Inches(1.5)) // 2, Inches(1.05), height=Inches(1.5))
+        text(slide, Inches(1), Inches(2.85), width - Inches(2), Inches(1.6), [title], 44, "FFFFFF", True,
+             PP_ALIGN.CENTER, MSO_ANCHOR.MIDDLE)
+        rect(slide, (width - Inches(1.6)) // 2, Inches(4.55), Inches(1.6), Inches(0.07), BRAND_ORANGE)
+        if subtitle:
+            text(slide, Inches(1.5), Inches(4.8), width - Inches(3), Inches(1), [subtitle], 22, "D6E4FF",
+                 align=PP_ALIGN.CENTER)
+        text(slide, Inches(1), height - Inches(0.95), width - Inches(2), Inches(0.5), [note], 13, "A9C1F0",
+             align=PP_ALIGN.CENTER)
+
+    cover(deck["title"], deck.get("subtitle", ""), "أُعدّ بواسطة فَطِن" if rtl else "Made with Fatin")
+    for number, item in enumerate(deck["slides"], 1):
+        slide = prs.slides.add_slide(blank)
+        rect(slide, 0, 0, width, Inches(1.35), BRAND_BLUE, BRAND_SKY)
+        rect(slide, 0, Inches(1.35), width, Inches(0.07), BRAND_ORANGE)
+        text(slide, Inches(0.6), Inches(0.15), width - Inches(1.2), Inches(1.05), [item["title"]], 32, "FFFFFF", True,
+             anchor=MSO_ANCHOR.MIDDLE)
+        chars = sum(len(b) for b in item["bullets"])
+        size = 28 if chars <= 140 else 24 if chars <= 260 else 21 if chars <= 380 else 18
+        text(slide, Inches(0.9), Inches(1.9), width - Inches(1.8), Inches(4.6), ["• " + b for b in item["bullets"]], size,
+             BRAND_INK, gap=12)
+        footer(slide, f"{number + 1} / {len(deck['slides']) + 2}")
+        if item.get("notes"):
+            slide.notes_slide.notes_text_frame.text = item["notes"]
+    cover("شكراً لكم" if rtl else "Thank you", deck["title"], "أُعدّ بواسطة فَطِن" if rtl else "Made with Fatin")
+    buffer = io.BytesIO()
+    prs.save(buffer)
+    return buffer.getvalue()
+
+
+def render_slides(result, base_name, key):
+    deck = result["deck"]
+    if result.get("source") == "local":
+        st.caption("⚡ أُنشئ هذا العرض محلياً لأن خدمة الذكاء الاصطناعي كانت غير متاحة؛ أعد إنشاءه بعد قليل لنتيجة أدق.")
+    html_block(slides_preview_html(deck))
+    if "pptx" not in result:
+        try:
+            result["pptx"] = build_pptx(deck)
+        except ImportError:
+            result["pptx"] = None
+    if result["pptx"]:
+        st.download_button(
+            "⬇️ تنزيل العرض (PowerPoint)",
+            data=result["pptx"],
+            file_name=f"{base_name}_slides.pptx",
+            mime="application/vnd.openxmlformats-officedocument.presentationml.presentation",
+            key=f"pptx_{key}",
+            type="primary",
+        )
+    else:
+        st.warning("لتنزيل العرض PowerPoint ثبّت المتطلبات: python -m pip install -r requirements.txt", icon="🧩")
+    notes = [(n, s["notes"]) for n, s in enumerate(deck["slides"], 1) if s.get("notes")]
+    if notes:
+        with st.expander("🗣️ ملاحظات المقدّم"):
+            for number, note in notes:
+                st.markdown(f"**الشريحة {number}:** {note}")
+
+
+EXTRA_DOC_FEATURES = [
+    ("💬 اسأل ملفك", "اسأل أي سؤال عن الملف، واعرف من أي صفحة جاء الجواب"),
+    ("🎧 استمع للملخص", "يقرأ لك الملخص بصوت واضح، وتقدر تنزّله MP3"),
+]
+
+
 def page_notebook():
     u = U()
     page_header(
         "📚",
         "مساعد المستندات",
         "مستندات فَطِن",
-        "ارفع أي ملف دراسي، ودع فَطِن يقرأه ويلخّصه ويحوّله إلى اختبار سريع وخريطة مفاهيمية.",
+        "ارفع أي ملف، ودع فَطِن يلخّصه ويحوّله إلى اختبار وخريطة مفاهيمية وعرض تقديمي، واسأله عن أي شيء فيه.",
     )
 
     uploaded = st.file_uploader(
-        "ارفع أي ملف دراسي (PDF أو Word أو PowerPoint أو Excel أو صورة أو ملف نصي)",
+        "ارفع أي ملف (PDF أو Word أو PowerPoint أو Excel أو صورة أو ملف نصي)",
         type=None,
         key=f"nb_upload_{u['username']}",
         help="الحد الأقصى 25 ميجابايت. الصور وملفات PDF المصوّرة (مثل Canva والمسح الضوئي) تُقرأ بالتعرف الضوئي على النصوص.",
     )
 
     if uploaded is None:
+        cards = [(t["label"], t["desc"]) for t in NOTEBOOK_TASKS.values()] + EXTRA_DOC_FEATURES
         html_block(
             '<div class="vita-card vita-empty"><div class="vita-empty-icon">📄</div>'
-            '<div class="vita-section" style="justify-content:center">ابدأ برفع ملف دراسي</div>'
+            '<div class="vita-section" style="justify-content:center">ابدأ برفع ملف</div>'
             '<div class="vita-muted">يقبل فَطِن ملفات PDF (حتى المصوّرة منها)، Word، PowerPoint، Excel، الصور، '
             "والملفات النصية، ويقرأ النصوص العربية والإنجليزية من الصور تلقائياً.</div>"
             '<div class="vita-feature-row">'
             + "".join(
-                f'<div class="vita-card"><b>{esc(t["label"])}</b><div class="vita-muted">{esc(t["desc"])}</div></div>'
-                for t in NOTEBOOK_TASKS.values()
+                f'<div class="vita-card"><b>{esc(label)}</b><div class="vita-muted">{esc(desc)}</div></div>'
+                for label, desc in cards
             )
             + "</div></div>"
         )
@@ -2468,7 +3138,7 @@ def page_notebook():
     except Exception as err:
         st.error(f"تعذّر قراءة الملف: {err}", icon="⚠️")
         return
-    text, ocr_count, ocr_note = document_text(parsed, file_id)
+    text, ocr_count, ocr_note, units = document_text(parsed, file_id)
     if ocr_note:
         st.warning(ocr_note, icon="🔍")
     if not text:
@@ -2504,20 +3174,21 @@ def page_notebook():
         "</div></div></div></div>"
     )
     if truncated:
-        st.info(f"المستند طويل، سيتم تحليل أول {doc_limit:,} حرف منه.", icon="✂️")
+        st.info(f"المستند طويل، سيتم تحليل أول {doc_limit:,} حرف منه في الأدوات (و«اسأل ملفك» يبحث في الملف كاملاً).", icon="✂️")
 
     with st.expander("👁️ معاينة النص المستخرج"):
         html_block(f'<div class="vita-preview">{esc(text[:4000])}{"…" if len(text) > 4000 else ""}</div>')
 
     section_title("🤖 أدوات فَطِن الذكية")
-    o1, o2 = st.columns(2)
+    o1, o2, o3 = st.columns(3)
     n_questions = o1.slider("عدد أسئلة الاختبار", 3, 15, 5, key="nb_questions")
     difficulty = o2.radio(
         "مستوى الصعوبة", ["سهل", "متوسط", "صعب"], index=1, horizontal=True, key="nb_difficulty"
     )
+    n_slides = o3.slider("عدد شرائح العرض", 4, 12, 7, key="nb_slides")
 
     clicked = None
-    for col, (kind, task) in zip(st.columns(3), NOTEBOOK_TASKS.items()):
+    for col, (kind, task) in zip(st.columns(len(NOTEBOOK_TASKS)), NOTEBOOK_TASKS.items()):
         with col:
             done_mark = " ✓" if kind in doc["results"] else ""
             if st.button(task["label"] + done_mark, key=f"nb_{kind}", type="primary"):
@@ -2528,7 +3199,8 @@ def page_notebook():
     if clicked:
         section_title(f"⏳ فَطِن يعمل على: {NOTEBOOK_TASKS[clicked]['title']}")
         doc_text = text[:doc_limit]
-        if clicked == "quiz":  # اختبار تفاعلي: أسئلة يجيب عنها الطالب ثم يُصحَّح
+        extra = {}
+        if clicked == "quiz":  # اختبار تفاعلي: أسئلة يجيب عنها المستخدم ثم يُصحَّح
             with st.container(border=True):
                 questions, source = generate_quiz(doc_text, uploaded.name, n_questions, difficulty)
             if not questions:
@@ -2536,6 +3208,15 @@ def page_notebook():
                 result, error = None, True
             else:
                 result, error = quiz_markdown(questions, difficulty, source == "local"), None
+        elif clicked == "slides":  # عرض تقديمي: شرائح تُعرض هنا وتُنزّل PowerPoint
+            with st.container(border=True):
+                deck, source = generate_slides(doc_text, uploaded.name, n_slides)
+            if not deck:
+                st.warning("المستند قصير جداً لصنع عرض منه. جرّب ملفاً أطول.", icon="📄")
+                result, error = None, True
+            else:
+                result, error = slides_markdown(deck, source == "local"), None
+                extra = {"deck": deck, "source": source}
         else:
             prompt = notebook_prompt(clicked, doc_text, uploaded.name, n_questions, difficulty)
             with st.container(border=True):
@@ -2546,7 +3227,7 @@ def page_notebook():
                     fallback=lambda: local_notebook(clicked, doc_text, n_questions, difficulty),
                 )
         if result and not error:
-            doc["results"][clicked] = {"text": result, "time": datetime.now()}
+            doc["results"][clicked] = {"text": result, "time": datetime.now(), **extra}
             if clicked == "quiz":
                 doc["results"]["quiz"].update(questions=questions, source=source, difficulty=difficulty)
                 retry_quiz(doc["results"]["quiz"])
@@ -2572,12 +3253,16 @@ def page_notebook():
             label_visibility="collapsed",
         )
         result = doc["results"][view]
+        base_name = uploaded.name.rsplit(".", 1)[0]
         with st.container(border=True):
             if view == "quiz" and result.get("questions"):
                 render_quiz(result, uploaded.name)
+            elif view == "slides" and result.get("deck"):
+                render_slides(result, base_name, file_id)
             else:
                 st.markdown(tidy_math(result["text"]))
-        base_name = uploaded.name.rsplit(".", 1)[0]
+                if view == "summary":
+                    render_listen(result, file_id, base_name)
         st.download_button(
             "⬇️ تنزيل النتيجة مع مفتاح الإجابات (Markdown)" if view == "quiz" else "⬇️ تنزيل النتيجة (Markdown)",
             data=result["text"].encode("utf-8"),
@@ -2585,6 +3270,8 @@ def page_notebook():
             mime="text/markdown",
             key=f"nb_download_{view}",
         )
+
+    render_ask_file(u, doc, units, uploaded.name, file_id, doc_limit)
 
 
 def render_notebook_history(u):
@@ -2885,6 +3572,573 @@ def page_profile():
 
 
 # ==================================================================
+# 5) محضر الاجتماع
+# ==================================================================
+AUDIO_EXTS = ["mp3", "wav", "m4a", "aac", "ogg", "oga", "opus", "flac", "webm", "mp4"]
+AUDIO_MIME = {
+    "mp3": "audio/mp3", "wav": "audio/wav", "m4a": "audio/mp4", "mp4": "audio/mp4", "aac": "audio/aac",
+    "ogg": "audio/ogg", "oga": "audio/ogg", "opus": "audio/ogg", "flac": "audio/flac", "webm": "audio/webm",
+}
+INLINE_AUDIO_LIMIT = 18 * 1024 * 1024  # أكبر من هذا يُرفع لـ Gemini كملف
+FREE_AUDIO_LIMIT = 10 * 1024 * 1024
+FILES_API = "https://generativelanguage.googleapis.com/upload/v1beta/files"
+NO_OWNER, NO_DUE = "غير محدد", "—"
+TASK_COLS = {"task": "المهمة", "owner": "المسؤول", "due": "الموعد", "done": "تمت"}
+
+TASK_CUES = (
+    "سيقوم", "ستقوم", "سوف", "سنقوم", "يجب", "مطلوب", "يتولى", "تتولى", "مسؤول", "مسؤولة", "متابعة", "تجهيز",
+    "إعداد", "اعداد", "إرسال", "ارسال", "تحديث", "مراجعة", "حجز", "التواصل", "لازم", "بيجهز", "بيرسل", "بتجهز",
+    "بترسل", "بيكلم", "بتكلم", "يرسل", "ترسل", "يجهز", "تجهز", "سأتواصل", "سأرسل", "سأجهز", "سأكلم", "سأحجز",
+    "سأتابع", "سأراجع", "سأكتب", "يتواصل", "تتواصل", "بيتواصل", "بتتواصل", "todo", "action item", " will ",
+)
+DECISION_CUES = (
+    "تقرر", "قررنا", "اتفقنا", "تم الاتفاق", "اتفق", "قرار", "وافق", "اعتماد", "تمت الموافقة", "decided", "agreed",
+)
+OWNER_RE = re.compile(
+    r"(?:على|يتولاها|تتولاها|مسؤولية)\s+([^\s،,.:؛]{2,20})"
+    r"|([^\s،,.:؛]{2,20})\s+(?:سيقوم|ستقوم|سوف|بيجهز|بيرسل|بتجهز|بترسل|يتولى|تتولى|مسؤول|مسؤولة)"
+)
+DUE_RE = re.compile(
+    r"(?:قبل|يوم|بحلول|موعد|حتى|خلال)\s+[^\s،,.؛]+(?:\s+(?:الجاي|القادم|القادمة|المقبل|المقبلة))?"
+    r"|بكرة|بكره|غداً|غدا|الأسبوع\s+(?:الجاي|القادم|المقبل)|نهاية\s+(?:الأسبوع|الشهر)"
+    r"|\d{1,2}\s*[/-]\s*\d{1,2}(?:\s*[/-]\s*\d{2,4})?"
+)
+
+
+# ---------------- من التسجيل إلى نص ----------------
+def compress_audio(data, ext):
+    """يحوّل التسجيل إلى MP3 أحادي خفيف (16 كيلوهرتز) عبر ffmpeg إن وُجد، فيصغر حجمه كثيراً."""
+    exe = shutil.which("ffmpeg")
+    if not exe:
+        return data, ext
+    try:
+        with tempfile.TemporaryDirectory() as folder:
+            src, dst = os.path.join(folder, "in." + ext), os.path.join(folder, "out.mp3")
+            with open(src, "wb") as fh:
+                fh.write(data)
+            done = subprocess.run(
+                [exe, "-loglevel", "error", "-y", "-i", src, "-vn", "-ac", "1", "-ar", "16000", "-b:a", "32k", dst],
+                capture_output=True, timeout=600,
+            )
+            if done.returncode == 0 and os.path.getsize(dst) > 0:
+                with open(dst, "rb") as fh:
+                    return fh.read(), "mp3"
+    except Exception:
+        pass
+    return data, ext
+
+
+def gemini_upload(data, mime):
+    """يرفع ملفاً كبيراً إلى Gemini (Files API) ويعيد رابطه بعد اكتمال معالجته."""
+    key = get_api_key()
+    start = requests.post(
+        FILES_API,
+        headers={
+            "x-goog-api-key": key,
+            "X-Goog-Upload-Protocol": "resumable",
+            "X-Goog-Upload-Command": "start",
+            "X-Goog-Upload-Header-Content-Length": str(len(data)),
+            "X-Goog-Upload-Header-Content-Type": mime,
+            "Content-Type": "application/json",
+        },
+        json={"file": {"display_name": "fatin-meeting"}},
+        timeout=30,
+    )
+    url = start.headers.get("x-goog-upload-url")
+    if start.status_code != 200 or not url:
+        raise VitaError(api_error_message(start))
+    done = requests.post(
+        url,
+        headers={"Content-Length": str(len(data)), "X-Goog-Upload-Offset": "0", "X-Goog-Upload-Command": "upload, finalize"},
+        data=data,
+        timeout=(10, 600),
+    )
+    info = (done.json() if done.status_code == 200 else {}).get("file") or {}
+    for _ in range(90):  # ننتظر حتى يجهز الملف للاستخدام
+        if info.get("state") in (None, "ACTIVE", "FAILED"):
+            break
+        time.sleep(2)
+        info = requests.get(f"{API_BASE.rsplit('/', 1)[0]}/{info['name']}", headers={"x-goog-api-key": key}, timeout=20).json()
+    if not info.get("uri") or info.get("state") == "FAILED":
+        raise VitaError("تعذّر رفع التسجيل إلى Gemini. جرّب تسجيلاً أقصر.")
+    return info["uri"]
+
+
+def gemini_generate(parts, system_instruction, temperature=0.2):
+    """طلب واحد غير متدفق إلى Gemini (للملفات الصوتية)."""
+    payload = {
+        "contents": [{"role": "user", "parts": parts}],
+        "systemInstruction": {"parts": [{"text": system_instruction}]},
+        "generationConfig": {"temperature": temperature},
+    }
+    headers = {"x-goog-api-key": get_api_key(), "Content-Type": "application/json"}
+    for model in model_candidates():
+        resp = requests.post(f"{API_BASE}/{model}:generateContent", headers=headers, json=payload, timeout=(10, 600))
+        if resp.status_code == 404:
+            continue
+        if resp.status_code != 200:
+            raise VitaError(api_error_message(resp))
+        st.session_state.active_model = model
+        candidates = resp.json().get("candidates") or []
+        parts_out = [p for c in candidates for p in (c.get("content") or {}).get("parts") or [] if not p.get("thought")]
+        return "".join(p.get("text", "") for p in parts_out).strip()
+    raise VitaError("لم يتم العثور على نموذج متاح من Gemini.")
+
+
+def free_transcribe(data, ext):
+    """محاولة مجانية بدون مفتاح لتحويل الصوت إلى نص (قد لا تتوفر دائماً)."""
+    if ext not in ("mp3", "wav") or len(data) > FREE_AUDIO_LIMIT:
+        return None
+    content = [
+        {"type": "text", "text": TRANSCRIBE_PROMPT},
+        {"type": "input_audio", "input_audio": {"data": base64.b64encode(data).decode("ascii"), "format": ext}},
+    ]
+    payload = {"model": "openai-audio", "messages": [{"role": "user", "content": content}]}
+    resp = requests.post(FREE_API_URL, json=payload, timeout=(10, 240))
+    if resp.status_code != 200:
+        return None
+    try:
+        return (resp.json()["choices"][0]["message"]["content"] or "").strip() or None
+    except (ValueError, KeyError, IndexError, TypeError):
+        return None
+
+
+def transcribe_audio(data, filename):
+    """تسجيل صوتي ← نص. يعيد (النص، رسالة الخطأ)."""
+    ext = filename.lower().rsplit(".", 1)[-1] if "." in filename else "wav"
+    data, ext = compress_audio(data, ext)
+    error = None
+    if get_api_key():
+        try:
+            mime = AUDIO_MIME.get(ext, "audio/" + ext)
+            if len(data) <= INLINE_AUDIO_LIMIT:
+                part = {"inline_data": {"mime_type": mime, "data": base64.b64encode(data).decode("ascii")}}
+            else:
+                part = {"file_data": {"mime_type": mime, "file_uri": gemini_upload(data, mime)}}
+            text = gemini_generate([part, {"text": TRANSCRIBE_PROMPT}], TRANSCRIBE_SYSTEM)
+            if text:
+                return text, None
+        except VitaError as err:
+            error = str(err)
+        except requests.exceptions.RequestException:
+            error = "انقطع الاتصال أثناء رفع التسجيل. حاول مرة أخرى."
+    try:
+        text = free_transcribe(data, ext)
+        if text:
+            return text, None
+    except requests.exceptions.RequestException:
+        pass
+    if not error:
+        error = "تعذّر تحويل التسجيل إلى نص الآن. اكتب الملاحظات نصاً، أو أعد المحاولة بعد قليل."
+        if not get_api_key():
+            error += " (تحويل التسجيلات يعمل بأفضل شكل عند إضافة مفتاح Gemini على الخادم.)"
+    return None, error
+
+
+# ---------------- من الملاحظات إلى محضر ----------------
+def minutes_prompt(notes, title, people, when):
+    names = "، ".join(people) if people else "غير مذكورين (استنتجهم من النص إن أمكن)"
+    return (
+        "حوّل ملاحظات الاجتماع التالية إلى محضر اجتماع منظم:\n"
+        "- summary: من 3 إلى 8 نقاط قصيرة تلخص أهم ما نوقش.\n"
+        "- decisions: القرارات التي اتُّفق عليها (قائمة فارغة إذا لا يوجد).\n"
+        "- tasks: كل مهمة مطلوبة بصياغة فعل واضح، ولكل مهمة owner (المسؤول عنها كما ورد في النص أو من الحضور، "
+        f"وإذا لم يتضح فاكتب «{NO_OWNER}») و due (الموعد إذا ذُكر، وإلا اكتب «{NO_DUE}»).\n"
+        "- اكتب بلغة الملاحظات نفسها، ولا تخترع شيئاً غير مذكور.\n"
+        "أعد النتيجة بصيغة JSON فقط بهذا الشكل:\n"
+        '{"title": "عنوان الاجتماع", "summary": ["نقطة"], "decisions": ["قرار"], '
+        '"tasks": [{"task": "المهمة", "owner": "المسؤول", "due": "الموعد"}]}\n\n'
+        f"---\nعنوان الاجتماع: {title or 'غير محدد'}\nالتاريخ: {when}\nالحضور: {names}\n"
+        f"الملاحظات أو نص التسجيل:\n<<<\n{notes}\n>>>"
+    )
+
+
+def parse_minutes_json(raw):
+    data = extract_json(raw)
+    if not data:
+        return None
+    summary = [clean_line(x) for x in data.get("summary") or [] if clean_line(x)]
+    decisions = [clean_line(x) for x in data.get("decisions") or [] if clean_line(x)]
+    tasks = []
+    for item in data.get("tasks") or []:
+        if isinstance(item, dict) and clean_line(item.get("task")):
+            tasks.append({
+                "task": clean_line(item.get("task")),
+                "owner": clean_line(item.get("owner")) or NO_OWNER,
+                "due": clean_line(item.get("due")) or NO_DUE,
+                "done": False,
+            })
+        elif isinstance(item, str) and clean_line(item):
+            tasks.append({"task": clean_line(item), "owner": NO_OWNER, "due": NO_DUE, "done": False})
+    if not (summary or decisions or tasks):
+        return None
+    return {"title": clean_line(data.get("title")), "summary": summary, "decisions": decisions, "tasks": tasks}
+
+
+def guess_owner(line, people):
+    norm = normalize_ar(line)
+    for person in people:
+        if normalize_ar(person) in norm:
+            return person
+    match = OWNER_RE.search(line)
+    speaker = re.match(r"^\s*([^\s:،]{2,20})\s*:", line)
+    candidates = ([match.group(1) or match.group(2)] if match else []) + ([speaker.group(1)] if speaker else [])
+    for candidate in candidates:
+        if candidate and word_key(candidate) not in STOP_KEYS and not candidate.isdigit():
+            return candidate
+    return NO_OWNER
+
+
+def local_minutes(notes, title, people):
+    """محضر بدون ذكاء اصطناعي: يفرز الأسطر إلى نقاط وقرارات ومهام ويحاول تحديد المسؤول والموعد."""
+    lines = [re.sub(r"^\s*(?:[-*•▪◦–]|\d+[.)])\s*", "", part).strip() for part in re.split(r"[\r\n]+|(?<=[.!؟?])\s+", notes)]
+    summary, decisions, tasks = [], [], []
+    for line in (line for line in lines if len(line.split()) >= 2):
+        norm = normalize_ar(f" {line} ")
+        if any(normalize_ar(cue) in norm for cue in DECISION_CUES):
+            decisions.append(shorten(line, 40))
+        elif any(normalize_ar(cue) in norm for cue in TASK_CUES):
+            due = DUE_RE.search(line)
+            tasks.append({"task": shorten(line, 30), "owner": guess_owner(line, people),
+                          "due": due.group(0) if due else NO_DUE, "done": False})
+        else:
+            summary.append(shorten(line, 40))
+    if len(summary) > 8:
+        summary = top_sentences(analyze_document("\n".join(summary)), 8) or summary[:8]
+    return {"title": title, "summary": summary, "decisions": decisions, "tasks": tasks}
+
+
+def generate_minutes(notes, title, people, when):
+    raw = ai_collect(
+        minutes_prompt(notes, title, people, when), MINUTES_SYSTEM, 0.3, "💭 *فَطِن يكتب محضر الاجتماع...*",
+        lambda raw: "🗂️ *فَطِن يحدد المهام والمسؤولين...*" if '"tasks"' in raw else None,
+    )
+    minutes = parse_minutes_json(raw)
+    if minutes:
+        return minutes, "ai"
+    return local_minutes(notes, title, people), "local"
+
+
+# ---------------- عرض المحضر وتنزيله ----------------
+def blank_cell(value):
+    return value is None or (isinstance(value, float) and math.isnan(value)) or str(value).strip() in ("", "nan", "None")
+
+
+def tasks_frame(tasks):
+    rows = [
+        {TASK_COLS["task"]: t.get("task", ""), TASK_COLS["owner"]: t.get("owner") or NO_OWNER,
+         TASK_COLS["due"]: t.get("due") or NO_DUE, TASK_COLS["done"]: bool(t.get("done"))}
+        for t in tasks
+    ]
+    frame = pd.DataFrame(rows, columns=list(TASK_COLS.values()))
+    frame[TASK_COLS["done"]] = frame[TASK_COLS["done"]].astype(bool)
+    return frame
+
+
+def frame_tasks(frame):
+    tasks = []
+    for _, row in frame.iterrows():
+        task = row.get(TASK_COLS["task"])
+        if blank_cell(task):
+            continue
+        owner, due, done = row.get(TASK_COLS["owner"]), row.get(TASK_COLS["due"]), row.get(TASK_COLS["done"])
+        tasks.append({
+            "task": str(task).strip(),
+            "owner": NO_OWNER if blank_cell(owner) else str(owner).strip(),
+            "due": NO_DUE if blank_cell(due) else str(due).strip(),
+            "done": False if blank_cell(done) else bool(done),
+        })
+    return tasks
+
+
+def find_meeting(meeting_id):
+    return next((m for m in U().get("meetings", []) if m["id"] == meeting_id), None)
+
+
+def apply_task_edits(meeting_id):
+    """يحفظ تعديلات جدول المهام فور حدوثها (تعديل، إضافة، حذف)."""
+    m = find_meeting(meeting_id)
+    if m is None:
+        return
+    state = st.session_state.get(f"mt_tasks_{meeting_id}_{m['v']}") or {}
+    frame = tasks_frame(m["tasks"])
+    for row, changes in (state.get("edited_rows") or {}).items():
+        for column, value in changes.items():
+            if column in frame.columns:
+                frame.at[int(row), column] = value
+    deleted = [int(i) for i in state.get("deleted_rows") or []]
+    if deleted:
+        frame = frame.drop(index=deleted)
+    added = [{k: v for k, v in row.items() if k in frame.columns} for row in state.get("added_rows") or []]
+    if added:
+        frame = pd.concat([frame, pd.DataFrame(added)], ignore_index=True)
+    m["tasks"] = frame_tasks(frame)
+    m["v"] += 1
+
+
+def list_card(title, items, empty):
+    body = "<ul>" + "".join(f"<li>{esc(x)}</li>" for x in items) + "</ul>" if items else f'<div class="vita-muted">{esc(empty)}</div>'
+    return f'<div class="vita-card vita-list-card"><div class="vita-section">{esc(title)}</div>{body}</div>'
+
+
+def minutes_markdown(m):
+    def cell(value):
+        return str(value).replace("|", "/")
+
+    lines = [f"# 📝 محضر اجتماع: {m['title']}", f"**📅 التاريخ:** {date_label(m['date'])}"]
+    if m["people"]:
+        lines.append(f"**👥 الحضور:** {'، '.join(m['people'])}")
+    lines += ["", "## 📌 النقاط الرئيسية"] + [f"- {x}" for x in m["summary"] or ["لم تُسجَّل نقاط."]]
+    lines += ["", "## ✅ القرارات"] + [f"- {x}" for x in m["decisions"] or ["لا توجد قرارات مسجلة."]]
+    lines += ["", "## 🗂️ المهام", "", "| المهمة | المسؤول | الموعد | الحالة |", "|---|---|---|---|"]
+    lines += [
+        f"| {cell(t['task'])} | {cell(t['owner'])} | {cell(t['due'])} | {'✅ تمت' if t['done'] else '⏳ قيد التنفيذ'} |"
+        for t in m["tasks"]
+    ] or ["| لا توجد مهام | | | |"]
+    return "\n".join(lines)
+
+
+def minutes_docx(m):
+    """محضر الاجتماع كملف Word يُقرأ من اليمين لليسار."""
+    from docx import Document
+    from docx.oxml import OxmlElement
+    from docx.oxml.ns import qn
+    from docx.shared import Pt, RGBColor
+
+    after_bidi = {qn("w:" + tag) for tag in (
+        "adjustRightInd", "snapToGrid", "spacing", "ind", "contextualSpacing", "mirrorIndents", "suppressOverlap",
+        "jc", "textDirection", "textAlignment", "textboxTightWrap", "outlineLvl", "divId", "cnfStyle", "rPr",
+        "sectPr", "pPrChange",
+    )}
+
+    def write(paragraph, text, size=12, bold=False, color=BRAND_INK, pad=0):
+        ppr = paragraph._p.get_or_add_pPr()
+        if is_rtl(text) or not re.search(r"[A-Za-z]", text):  # فقرة من اليمين لليسار (w:bidi بترتيبه الصحيح)
+            bidi = OxmlElement("w:bidi")
+            later = next((child for child in ppr if child.tag in after_bidi), None)
+            if later is None:
+                ppr.append(bidi)
+            else:
+                later.addprevious(bidi)
+        run = paragraph.add_run(text)
+        run.font.size, run.font.bold, run.font.cs_bold = Pt(size), bold, bold
+        run.font.color.rgb = RGBColor.from_string(color)
+        run.font.rtl = is_rtl(text)
+        rpr = run._r.get_or_add_rPr()
+        fonts = rpr.get_or_add_rFonts()
+        for attr in ("w:ascii", "w:hAnsi", "w:cs"):
+            fonts.set(qn(attr), "Arial")
+        size_cs = OxmlElement("w:szCs")
+        size_cs.set(qn("w:val"), str(int(size * 2)))
+        rpr.find(qn("w:sz")).addnext(size_cs)
+        if pad:
+            paragraph.paragraph_format.space_before = paragraph.paragraph_format.space_after = Pt(pad)
+        return paragraph
+
+    doc = Document()
+    for section in doc.sections:
+        section.left_margin = section.right_margin = Pt(64)
+    write(doc.add_paragraph(), f"محضر اجتماع: {m['title']}", 20, True, BRAND_BLUE)
+    meta = f"التاريخ: {date_label(m['date'])}" + (f"    |    الحضور: {'، '.join(m['people'])}" if m["people"] else "")
+    write(doc.add_paragraph(), meta, 11, color=BRAND_GRAY)
+    for heading, items, empty in (
+        ("النقاط الرئيسية", m["summary"], "لم تُسجَّل نقاط."),
+        ("القرارات", m["decisions"], "لا توجد قرارات مسجلة."),
+    ):
+        write(doc.add_paragraph(), heading, 15, True, BRAND_BLUE)
+        for item in items or [empty]:
+            write(doc.add_paragraph(), "• " + item, 12)
+    write(doc.add_paragraph(), "المهام والمسؤولون", 15, True, BRAND_BLUE)
+    table = doc.add_table(rows=1, cols=4)
+    table.style = "Table Grid"
+    table._tbl.tblPr.get_or_add_bidiVisual()  # أول عمود على اليمين
+    for cell, title in zip(table.rows[0].cells, ("المهمة", "المسؤول", "الموعد", "الحالة")):
+        shade = OxmlElement("w:shd")
+        shade.set(qn("w:val"), "clear")
+        shade.set(qn("w:color"), "auto")
+        shade.set(qn("w:fill"), BRAND_BLUE)
+        cell._tc.get_or_add_tcPr().append(shade)
+        write(cell.paragraphs[0], title, 12, True, "FFFFFF", pad=4)
+    for task in m["tasks"]:
+        values = (task["task"], task["owner"], task["due"], "تمت ✓" if task["done"] else "قيد التنفيذ")
+        for cell, value in zip(table.add_row().cells, values):
+            write(cell.paragraphs[0], value, 11, pad=4)
+    write(doc.add_paragraph(), "", 8)
+    write(doc.add_paragraph(), "أُعدّ هذا المحضر بواسطة فَطِن", 9, color=BRAND_GRAY)
+    buffer = io.BytesIO()
+    doc.save(buffer)
+    return buffer.getvalue()
+
+
+def render_minutes(m):
+    chips = f'<span class="vita-chip">📅 {esc(date_label(m["date"]))}</span>'
+    chips += "".join(f'<span class="vita-chip">👤 {esc(p)}</span>' for p in m["people"])
+    open_tasks = sum(1 for t in m["tasks"] if not t["done"])
+    chips += f'<span class="vita-chip">🗂️ {len(m["tasks"])} مهام · {open_tasks} قيد التنفيذ</span>'
+    html_block(
+        f'<div class="vita-card"><div class="vita-minutes-title">📝 {esc(m["title"])}</div>'
+        f'<div class="vita-chips">{chips}</div></div>'
+    )
+    if m.get("source") == "local":
+        st.caption("⚡ كُتب هذا المحضر محلياً لأن خدمة الذكاء الاصطناعي كانت غير متاحة؛ أعد إنشاءه بعد قليل لنتيجة أدق.")
+    left, right = st.columns(2)
+    with left:
+        html_block(list_card("📌 النقاط الرئيسية", m["summary"], "لم تُسجَّل نقاط."))
+    with right:
+        html_block(list_card("✅ القرارات", m["decisions"], "لا توجد قرارات مسجلة."))
+
+    section_title("🗂️ المهام والمسؤولون")
+    st.caption("عدّل أي مهمة أو مسؤولها أو موعدها مباشرة، وأضف مهمة من الصف الأخير (+)، وعلّم المنجز منها.")
+    if m["people"]:
+        owners = list(dict.fromkeys([*m["people"], *(t["owner"] for t in m["tasks"]), NO_OWNER]))
+        owner_col = st.column_config.SelectboxColumn(TASK_COLS["owner"], options=owners, default=NO_OWNER, width="small")
+    else:
+        owner_col = st.column_config.TextColumn(TASK_COLS["owner"], default=NO_OWNER, width="small")
+    st.data_editor(
+        tasks_frame(m["tasks"]),
+        key=f"mt_tasks_{m['id']}_{m['v']}",
+        num_rows="dynamic",
+        hide_index=True,
+        column_config={
+            TASK_COLS["task"]: st.column_config.TextColumn(TASK_COLS["task"], width="large", default=""),
+            TASK_COLS["owner"]: owner_col,
+            TASK_COLS["due"]: st.column_config.TextColumn(TASK_COLS["due"], width="small", default=NO_DUE),
+            TASK_COLS["done"]: st.column_config.CheckboxColumn(TASK_COLS["done"], width="small", default=False),
+        },
+        # الجدول يُرسم من اليسار لليمين، لذا نعكس ترتيب الأعمدة ليُقرأ من اليمين كالعربية
+        column_order=list(reversed(list(TASK_COLS.values()))),
+        on_change=apply_task_edits,
+        args=(m["id"],),
+        **stretch_kwargs(st.data_editor),
+    )
+    name = re.sub(r"[\\/:*?\"<>|]+", " ", m["title"]).strip() or "meeting"
+    d1, d2, d3 = st.columns(3)
+    try:
+        d1.download_button("⬇️ المحضر (Word)", data=minutes_docx(m), file_name=f"{name}.docx", key=f"mt_docx_{m['id']}",
+                           mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document", type="primary")
+    except ImportError:
+        d1.caption("لتنزيل Word ثبّت المتطلبات: python -m pip install -r requirements.txt")
+    d2.download_button("⬇️ المحضر (Markdown)", data=minutes_markdown(m).encode("utf-8"), file_name=f"{name}.md",
+                       mime="text/markdown", key=f"mt_md_{m['id']}")
+    d3.download_button("⬇️ المهام (CSV)", data=tasks_frame(m["tasks"]).to_csv(index=False).encode("utf-8-sig"),
+                       file_name=f"{name}_tasks.csv", mime="text/csv", key=f"mt_csv_{m['id']}")
+    if m.get("transcript"):
+        with st.expander("🎙️ نص التسجيل"):
+            html_block(f'<div class="vita-preview">{esc(m["transcript"])}</div>')
+
+
+def create_minutes(u, title, when, people_raw, notes, note_file, audio):
+    people = [p.strip() for p in re.split(r"[،,;؛\n]+", people_raw or "") if p.strip()][:30]
+    parts, transcript = [], None
+    if notes and notes.strip():
+        parts.append(notes.strip())
+    if note_file is not None:
+        if note_file.name.lower().rsplit(".", 1)[-1] in AUDIO_EXTS and audio is None:
+            audio = note_file  # ملف صوتي رُفع في خانة الملفات
+        else:
+            data = note_file.getvalue()
+            try:
+                parsed = parse_document(data, note_file.name)
+                file_text, _, ocr_note, _ = document_text(parsed, hashlib.sha1(data).hexdigest()[:16])
+                if ocr_note:
+                    st.warning(ocr_note, icon="🔍")
+                if file_text:
+                    parts.append(file_text)
+            except UnsupportedFile as err:
+                st.warning(str(err), icon="📄")
+            except Exception as err:
+                st.error(f"تعذّر قراءة الملف: {err}", icon="⚠️")
+    if audio is not None:
+        with st.spinner("🎙️ فَطِن يحوّل التسجيل إلى نص..."):
+            transcript, error = transcribe_audio(audio.getvalue(), getattr(audio, "name", "") or "recording.wav")
+        if transcript:
+            parts.append(transcript)
+        else:
+            st.warning(error, icon="🎙️")
+    if not parts:
+        if audio is None:
+            st.warning("اكتب ملاحظات الاجتماع، أو ارفع ملفاً أو تسجيلاً صوتياً أولاً.", icon="📝")
+        return
+    limit = MAX_DOC_CHARS if get_api_key() else FREE_MAX_DOC_CHARS
+    with st.container(border=True):
+        minutes, source = generate_minutes("\n\n".join(parts)[:limit], title, people, when.isoformat())
+    record = {
+        "id": hashlib.md5(f"{time.time()}{title}".encode("utf-8")).hexdigest()[:8],
+        "title": title.strip() or minutes.get("title") or f"اجتماع {when:%d/%m/%Y}",
+        "date": when.isoformat(),
+        "people": people,
+        "summary": minutes["summary"],
+        "decisions": minutes["decisions"],
+        "tasks": minutes["tasks"],
+        "transcript": transcript,
+        "source": source,
+        "v": 0,
+        "created": datetime.now(),
+    }
+    u["meetings"].insert(0, record)
+    del u["meetings"][20:]
+    log_activity("📝", f"أنشأت محضر اجتماع: «{record['title']}»")
+    flash("تم تجهيز محضر الاجتماع", icon="📝")
+    st.rerun()
+
+
+def page_meeting():
+    u = U()
+    meetings = u.setdefault("meetings", [])
+    page_header(
+        "📝",
+        "محضر الاجتماع",
+        "Meeting Minutes",
+        "حوّل ملاحظات الاجتماع أو تسجيله إلى نقاط وقرارات ومهام، مع تحديد المسؤول عن كل مهمة.",
+    )
+    with st.container(border=True):
+        c1, c2 = st.columns([2, 1])
+        title = c1.text_input("عنوان الاجتماع (اختياري)", key="mt_title", placeholder="مثال: اجتماع فريق المشروع")
+        when = c2.date_input("تاريخ الاجتماع", value=date.today(), key="mt_date", format="DD/MM/YYYY")
+        people_raw = st.text_input(
+            "الحضور (اختياري)",
+            key="mt_people",
+            placeholder="مثال: سارة، أحمد، مريم",
+            help="أسماء الحضور تساعد فَطِن يحدد المسؤول عن كل مهمة بدقة.",
+        )
+        tab_notes, tab_file, tab_audio = st.tabs(["✍️ الملاحظات", "📎 ملف", "🎙️ تسجيل صوتي"])
+        with tab_notes:
+            notes = st.text_area(
+                "ملاحظات الاجتماع",
+                key="mt_notes",
+                height=210,
+                label_visibility="collapsed",
+                placeholder="اكتب أو الصق ملاحظات الاجتماع هنا...\nمثال: اتفقنا على إطلاق الموقع الشهر الجاي، "
+                "وأحمد بيجهز التقرير قبل الخميس.",
+            )
+        with tab_file:
+            note_file = st.file_uploader("ملف الملاحظات (Word أو PDF أو نص أو صورة)", key="mt_file")
+        with tab_audio:
+            st.caption("سجّل الاجتماع مباشرة أو ارفع تسجيلاً، وفَطِن يحوّله إلى نص ثم إلى محضر.")
+            recorded = st.audio_input("سجّل الاجتماع", key="mt_rec")
+            audio_file = st.file_uploader("أو ارفع تسجيلاً صوتياً", type=AUDIO_EXTS, key="mt_audio")
+        make = st.button("📝 اصنع المحضر", key="mt_make", type="primary")
+    if make:
+        create_minutes(u, title, when, people_raw, notes, note_file, recorded or audio_file)
+
+    if not meetings:
+        html_block(
+            '<div class="vita-card vita-empty"><div class="vita-empty-icon">🗂️</div>'
+            '<div class="vita-section" style="justify-content:center">محضرك يظهر هنا</div>'
+            '<div class="vita-muted">النقاط الرئيسية، والقرارات، وجدول المهام مع المسؤول والموعد، '
+            "وتقدر تنزّله Word أو تشارك المهام كملف CSV.</div></div>"
+        )
+        return
+    section_title("📋 آخر محضر")
+    render_minutes(meetings[0])
+    if len(meetings) > 1:
+        section_title("🗂️ محاضرك السابقة")
+        for m in meetings[1:]:
+            with st.expander(f"📝 {m['title']} — {date_label(m['date'])}"):
+                st.markdown(minutes_markdown(m))
+
+
+# ==================================================================
 # التشغيل الرئيسي
 # ==================================================================
 def main():
@@ -2913,6 +4167,7 @@ def main():
         "board": page_board,
         "sheets": page_sheets,
         "notebook": page_notebook,
+        "meeting": page_meeting,
         "profile": page_profile,
     }
     pages.get(st.session_state.page, page_chat)()
