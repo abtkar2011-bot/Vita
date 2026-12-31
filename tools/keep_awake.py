@@ -14,8 +14,9 @@ from pathlib import Path
 from playwright.sync_api import sync_playwright
 
 url = (os.environ.get("APP_URL") or Path(__file__).with_name("app_url.txt").read_text(encoding="utf-8")).strip()
-if not url.startswith("https://"):
-    sys.exit("Put the site's link (https://….streamlit.app) in tools/app_url.txt")
+if "PUT-THE-LINK-HERE" in url or not url.startswith(("https://", "http://")):
+    print("Nothing to do yet: put the site's link (https://….streamlit.app) in tools/app_url.txt")
+    sys.exit(0)
 
 WAKE_BUTTON = re.compile(r"get this app back up", re.I)
 APP_READY = '[data-testid="stApp"], [data-testid="stAppViewContainer"]'
