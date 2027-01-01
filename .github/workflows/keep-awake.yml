@@ -1,0 +1,51 @@
+name: Keep فَطِن awake
+
+# Streamlit Community Cloud puts an app to sleep after 12 hours without visitors, and then
+# people coming from Instagram see "This app has gone to sleep". This opens the site in a real
+# browser every 4 hours, and wakes it up if it is asleep, so it is always ready.
+on:
+  schedule:
+    - cron: "17 */4 * * *"
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - ".github/workflows/keep-awake.yml"
+      - "tools/keep_awake.py"
+      - "tools/app_url.txt"
+
+permissions:
+  contents: read
+  actions: write
+
+concurrency:
+  group: keep-awake
+
+jobs:
+  visit:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install a headless browser
+        run: |
+          pip install playwright==1.49.1
+          python -m playwright install --with-deps chromium
+      - name: Visit the site (and wake it up if it is asleep)
+        run: python tools/keep_awake.py
+      - name: Stop GitHub from pausing this schedule after 60 quiet days
+        if: always()
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/${{ github.repository }}/actions/workflows/keep-awake.yml/enable" || true
+      - name: Keep a screenshot of the visit
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: keep-awake-screenshot
+          path: keep_awake.png
+          retention-days: 3
+          if-no-files-found: ignore
